@@ -17,6 +17,7 @@ import re
 import json
 import time
 import socket
+import tempfile
 import hashlib
 import threading
 from datetime import datetime
@@ -37,8 +38,22 @@ urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 GITHUB_API = "https://api.github.com"
 RAW_BASE = "https://raw.githubusercontent.com"
 
-DATA_FILE = "iptv_data.json"
-TOKEN_FILE = "gh_token.json"
+def _writable_dir(pref):
+    """أول مجلد قابل للكتابة (بعض بيئات الـ Cloud بتكون read-only)."""
+    try:
+        os.makedirs(pref, exist_ok=True)
+        probe = os.path.join(pref, ".beast_probe")
+        with open(probe, "w") as f:
+            f.write("1")
+        os.remove(probe)
+        return pref
+    except Exception:
+        return tempfile.gettempdir()
+
+
+DATA_DIR = _writable_dir(os.environ.get("BEAST_DATA_DIR", os.getcwd()))
+DATA_FILE = os.path.join(DATA_DIR, "iptv_data.json")
+TOKEN_FILE = os.path.join(DATA_DIR, "gh_token.json")
 PASSWORD = os.environ.get("BEAST_PASSWORD", "BEAST_V17_PRO")
 
 REQUEST_TIMEOUT = 15        # طلبات GitHub
@@ -341,6 +356,42 @@ def _clean_host(host):
     return (host or "").strip().lower().rstrip(".")
 
 
+def _safe_url_parts(u):
+    """
+    urlsplit آمن: بعض الروابط فيها بورت غلط (مثال http://host:abc/ أو :99999999)
+    فـ u.port بيرمي ValueError的程序 المتوقفة. هنا بنرجّع None بدل ما البرنامج يطيح.
+    """
+    try:
+        host = u.hostname
+    except ValueError:
+        return None, None
+    try:
+        port = u.port
+    except ValueError:
+        port = None
+    if port is not None and not (0 < port <= 65535):
+        port = None
+    return host, port
+
+
+PORT_IN_URL = re.compile(r":(\d*)$")
+
+
+def _bad_port(u):
+    """True لو الـ URL فيه بورت مش صالح (حروف أو رقم خارج المدى 1-65535)."""
+    m = PORT_IN_URL.search((u.netloc or ""))
+    if not m:
+        return False
+    digits = m.group(1)
+    if not digits:
+        return True
+    try:
+        p = int(digits)
+    except Exception:
+        return True
+    return not (0 < p <= 65535)
+
+
 def _base_url(scheme, host, port):
     default = 443 if scheme == "https" else 80
     if port and int(port) != default:
@@ -376,7 +427,10 @@ def extract_xtream(text):
             u = urlsplit(raw)
         except Exception:
             continue
-        host = _clean_host(u.hostname)
+        if _bad_port(u):
+            continue
+        raw_host, raw_port = _safe_url_parts(u)
+        host = _clean_host(raw_host)
         if not host or "." not in host:
             continue
         try:
@@ -387,12 +441,12 @@ def extract_xtream(text):
         pwd = _pick(params, "password", "pass", "passwd", "pass_word")
         path = (u.path or "").lower()
         scheme = u.scheme or "http"
-        base = _base_url(scheme, host, u.port)
+        base = _base_url(scheme, host, raw_port)
 
         if user and pwd and CRED_RE.match(user) and CRED_RE.match(pwd):
             found.add(base + "|" + user + "|" + pwd)
             cred_bases.add(base)
-        elif u.port and (path in ("", "/") or path.endswith(".php")):
+        elif raw_port and (path in ("", "/") or path.endswith(".php")):
             found.add(base)
 
     def inside_url(pos):
@@ -478,11 +532,16 @@ def check_xtream(entry, timeout=CHECK_TIMEOUT, fast=False):
 
     try:
         parsed = urlsplit(base)
-        host = _clean_host(parsed.hostname)
+        if _bad_port(parsed):
+            res["err"] = "بورت غير صالح"
+            res["checked_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            return res
+        raw_host, raw_port = _safe_url_parts(parsed)
+        host = _clean_host(raw_host)
         if not host:
             res["err"] = "رابط غير صالح"
             return res
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        port = raw_port or (443 if parsed.scheme == "https" else 80)
 
         # 1) فحص سريع للبوابة: لو مقفولة نوقف هنا (أسرع طريقة لقتل السيرفرات الميتة)
         if not tcp_preflight(host, port, TCP_TIMEOUT):
@@ -706,11 +765,11 @@ def main_app():
         with c2:
             auto_check = st.checkbox("فحص تلقائي", value=True)
         with c3:
-            max_check = st.number_input("حد الفحص", 5, 500, 100, step=5)
+            max_check = st.number_input("حد الفحص", 5, 3000, 200, step=10)
         with c4:
             fast_mode = st.checkbox("⚡ فحص سريع (بلا عدّ)", value=False,
                                     help="يتخطّى عدّ القنوات/الأفلام => أسرع بكتير")
-        open_files = st.slider("عدد الملفات المفتوحة للتحليل", 0, 600, 250, step=50,
+        open_files = st.slider("عدد الملفات المفتوحة للتحليل", 0, 1000, 400, step=50,
                                 help="0 = من غير تحميل (استخراج من نتائج البحث فقط)")
 
         if st.button("🚀 ابدأ", use_container_width=True, key="btn_tab1"):
@@ -721,22 +780,37 @@ def main_app():
     # ---------- TAB 2 ----------
     with tab2:
         st.subheader("⚡ بحث تلقائي بكلمات متعددة")
-        st.caption("10 كلمات × 10 صفحات = أسرع طريق لتجيب أكبر عدد سيرفرات")
+        full_auto = st.checkbox(
+            "🔄 وضع شامل: كل الكلمات × كل الصفحات", value=True, key="full_auto",
+            help="12 كلمة × 10 صفحات = 120 طلب. حد GitHub 10 طلب/دقيقة "
+                 "يعني ~12 دقيقة. شغّله لما تكون فاضي وتبي أكبر عدد.")
         selected = st.multiselect("الكلمات المفتاحية", DEFAULT_QUERIES,
-                                   default=DEFAULT_QUERIES[:6])
+                                   default=DEFAULT_QUERIES[:6], disabled=full_auto)
         c1, c2, c3 = st.columns(3)
         with c1:
-            pages2 = st.number_input("صفحات/كلمة", 1, CODE_SEARCH_MAX_PAGE, 2, key="auto_pages")
+            pages2 = st.number_input("صفحات/كلمة", 1, CODE_SEARCH_MAX_PAGE, 2, key="auto_pages",
+                                     disabled=full_auto)
         with c2:
             per_page2 = st.slider("نتائج/صفحة", 10, 100, 100, key="auto_pp")
         with c3:
-            auto_check2 = st.checkbox("فحص تلقائي", value=False, key="auto_chk")
+            auto_check2 = st.checkbox("فحص تلقائي", value=True, key="auto_chk")
         fast2 = st.checkbox("⚡ فحص سريع (بلا عدّ)", value=True, key="auto_fast")
-        open_files2 = st.slider("عدد الملفات المفتوحة", 0, 600, 300, step=50, key="auto_open")
+        open_files2 = st.slider("عدد الملفات المفتوحة", 0, 1000, 600, step=50, key="auto_open")
+        max_check2 = st.number_input("حد الفحص", 5, 3000, 500, step=10, key="auto_max")
 
         if st.button("⚡ ابدأ البحث الضخم", use_container_width=True, key="btn_auto"):
-            if selected:
-                run_search(selected, int(pages2), int(per_page2), auto_check2, 150,
+            if full_auto:
+                st.info("🔄 شامل: " + str(len(DEFAULT_QUERIES)) + " كلمة × " +
+                        str(CODE_SEARCH_MAX_PAGE) + " صفحات = " +
+                        str(len(DEFAULT_QUERIES) * CODE_SEARCH_MAX_PAGE) +
+                        " طلب (~" + str(int(len(DEFAULT_QUERIES) * CODE_SEARCH_MAX_PAGE / 10)) +
+                        " دقيقة بسبب حد GitHub)")
+                run_search(DEFAULT_QUERIES, CODE_SEARCH_MAX_PAGE, int(per_page2),
+                           auto_check2, int(max_check2), sort_indexed=new_first,
+                           fast=fast2, open_files=open_files2, workers=workers,
+                           check_timeout=int(chk_to))
+            elif selected:
+                run_search(selected, int(pages2), int(per_page2), auto_check2, int(max_check2),
                            sort_indexed=new_first, fast=fast2, open_files=open_files2,
                            workers=workers, check_timeout=int(chk_to))
             else:
@@ -771,12 +845,19 @@ def main_app():
             st.info("📭 فاضي")
         else:
             alive = {k: v for k, v in servers_map.items() if v.get("alive")}
+            xt_map = {k: v for k, v in servers_map.items()
+                      if v.get("alive") and v.get("kind") == "xtream"}
             st.write("**" + str(len(servers_map)) + "** نتيجة · **" + str(len(alive)) +
-                     "** شغّال · **" + str(len(raw_map)) + "** تم استخراجها (غير مفحوصة)")
+                     "** شغّال · **" + str(len(xt_map)) + "** اكستريم · **" +
+                     str(len(raw_map)) + "** تم استخراجها (غير مفحوصة)")
+
+            show_xt = st.checkbox("🎬 اعرض الاكستريم الشغال بس", value=True, key="saved_xt")
 
             if servers_map:
                 rows = []
                 for k, v in servers_map.items():
+                    if show_xt and not (v.get("alive") and v.get("kind") == "xtream"):
+                        continue
                     rows.append({
                         "url": v.get("url", ""), "user": v.get("user") or "",
                         "pass": v.get("pass") or "", "status": v.get("status", ""),
@@ -804,8 +885,9 @@ def main_app():
                                    file_name="export.json", mime="application/json")
             with c3:
                 alive_entries = "\n".join(sorted(
-                    v.get("entry", "") for v in servers_map.values() if v.get("alive")))
-                st.download_button("📥 TXT (شغّال بس)", alive_entries,
+                    v.get("entry", "") for v in servers_map.values()
+                    if v.get("alive") and v.get("kind") == "xtream"))
+                st.download_button("📥 TXT (اكستريم شغال)", alive_entries,
                                    file_name="xtream_alive.txt", mime="text/plain")
 
             c1, c2 = st.columns(2)
@@ -1012,21 +1094,30 @@ def run_check(entries=None, saved_only=False, workers=MAX_WORKERS,
 
     results.sort(key=lambda r: (not r.get("alive"), -int(r.get("channels") or 0)))
     ok = sum(1 for r in results if r.get("alive"))
-    c1, c2, c3 = st.columns(3)
-    c1.metric("✅ يعمل", ok)
-    c2.metric("❌ فاشل", len(results) - ok)
-    c3.metric("📊 الإجمالي", len(results))
+    xt = [r for r in results if r.get("alive") and r.get("kind") == "xtream"]
+    other = [r for r in results if r.get("alive") and r.get("kind") != "xtream"]
+    c1, c2, c3, c4 = st.columns(4)
+    c1.metric("🎬 اكستريم شغال", len(xt))
+    c2.metric("✅ شغال (m3u)", len(other))
+    c3.metric("❌ فاشل", len(results) - ok)
+    c4.metric("📊 الإجمالي", len(results))
 
-    for r in results:
-        if r.get("alive"):
-            with st.expander(str(r.get("status", "")) + " " + str(r.get("url", "?")) +
-                             " — " + str(r.get("channels", 0)) + " قناة"):
-                st.write("👤 " + str(r.get("user")) + " | 🔑 " + str(r.get("pass")))
-                st.write("📅 Exp: " + str(r.get("exp_read", "N/A")) + " | 🔗 Conn: " +
-                         str(r.get("active")) + "/" + str(r.get("max_conn")))
-                st.write("🌍 " + str(r.get("tz", "N/A")))
-                st.write("📺 " + str(r.get("channels", 0)) + " | 🎬 " +
-                         str(r.get("movies", 0)) + " | 📼 " + str(r.get("series", 0)))
+    if xt:
+        st.success("🎬 " + str(len(xt)) + " سيرفر اكستريم شغال · دول بس اللي شغالين")
+    for r in xt:
+        with st.expander(str(r.get("status", "")) + " " + str(r.get("url", "?")) +
+                         " — " + str(r.get("channels", 0)) + " قناة"):
+            st.write("👤 " + str(r.get("user")) + " | 🔑 " + str(r.get("pass")))
+            st.write("📅 Exp: " + str(r.get("exp_read", "N/A")) + " | 🔗 Conn: " +
+                     str(r.get("active")) + "/" + str(r.get("max_conn")))
+            st.write("🌍 " + str(r.get("tz", "N/A")))
+            st.write("📺 " + str(r.get("channels", 0)) + " | 🎬 " +
+                     str(r.get("movies", 0)) + " | 📼 " + str(r.get("series", 0)))
+
+    if other:
+        with st.expander("🆕 شغال بس m3u (مش اكستريم): " + str(len(other))):
+            for r in other:
+                st.write(str(r.get("url", "?")) + " — " + str(r.get("channels", 0)) + " قناة")
 
     data = load_data()
     smap = data.setdefault("servers", {})
